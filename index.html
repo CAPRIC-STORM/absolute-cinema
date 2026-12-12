@@ -2042,8 +2042,9 @@ function normalizedModule(item, importMode = true) {
   const channel = item.channel === 'ambience' || (kind === 'stop' && item.channel === 'all') ? item.channel : 'music';
   if (kind === 'stop') return { id, kind, channel, fadeOut: numberIn(item.fadeOut, 0, 15, 1.2) };
   if (typeof item.asset !== 'string') throw new Error('Une piste sonore est manquante.');
+  const permanent = kind === 'music' && item.permanent === true;
   return {
-    id, kind, asset: item.asset, channel, loop: kind === 'music' && item.loop !== false,
+    id, kind, asset: item.asset, channel, permanent, loop: permanent || (kind === 'music' && item.loop !== false),
     start: kind === 'music' && item.start === 'after' ? 'after' : 'cue',
     volume: numberIn(item.volume, 0, 100, 72), fadeIn: numberIn(item.fadeIn, 0, 15, kind === 'music' ? 1.5 : 0),
     fadeOut: numberIn(item.fadeOut, 0, 15, kind === 'music' ? 1.5 : 0),
@@ -2534,6 +2535,8 @@ class AudioDeck {
   cache = new Map();
   channels = new Map();
   pending = new Map();
+  permanent = new Set();
+  deferred = new Map();
   voices = new Set();
   epoch = 0;
   muted = false;
@@ -2588,6 +2591,7 @@ class AudioDeck {
   }
 
   stopChannel(channel, duration) {
+    this.cancelDeferred(channel);
     this.pending.delete(channel);
     const fading = this.channels.get(channel);
     if (!fading) return;
@@ -2599,8 +2603,32 @@ class AudioDeck {
     this.epoch++;
     this.pending.clear();
     this.channels.clear();
+    this.permanent.clear();
+    for (const channel of this.deferred.keys()) this.cancelDeferred(channel);
     for (const voice of this.voices) this.fade(voice, 0);
     if (clearCache) this.cache.clear();
+  }
+
+  cancelDeferred(channel) {
+    const ticket = this.deferred.get(channel);
+    this.deferred.delete(channel);
+    ticket?.clock?.stop();
+  }
+
+  followAfterCycle(module, following, ticket, end) {
+    if (this.deferred.get(module.channel) !== ticket) return;
+    const clock = this.context.createConstantSource();
+    clock.offset.value = 0;
+    clock.connect(this.master);
+    clock.addEventListener('ended', () => {
+      clock.disconnect();
+      if (this.deferred.get(module.channel) !== ticket) return;
+      this.deferred.delete(module.channel);
+      void this.play(following[0], false, following.slice(1));
+    }, { once: true });
+    clock.start();
+    ticket.clock = clock;
+    clock.stop(end);
   }
 
   async play(module, restored = false, following = []) {
@@ -2614,10 +2642,21 @@ class AudioDeck {
     const asset = project.assets.get(module.asset);
     if (!asset) return;
     const epoch = this.epoch;
-    const track = module.kind === 'music';
+    const persistent = module.permanent === true;
+    const track = module.kind === 'music' && !persistent;
+    if (persistent && this.permanent.has(module)) return;
     const last = following.at(-1) ?? module;
     const ticket = { last };
-    if (track) this.pending.set(module.channel, ticket);
+    if (track) {
+      this.cancelDeferred(module.channel);
+      this.pending.set(module.channel, ticket);
+    } else if (persistent) {
+      this.permanent.add(module);
+      if (following.length) {
+        this.cancelDeferred(module.channel);
+        this.deferred.set(module.channel, ticket);
+      }
+    }
     try {
       const buffer = await this.buffer(asset);
       if (epoch !== this.epoch || (track && this.pending.get(module.channel) !== ticket)) return;
@@ -2626,7 +2665,7 @@ class AudioDeck {
       const gain = this.context.createGain();
       const now = this.context.currentTime;
       const level = module.volume / 100;
-      const loop = module.loop && !following.length;
+      const loop = persistent || (module.loop && !following.length);
       const fadeIn = Math.min(restored ? .35 : module.fadeIn, loop ? 15 : buffer.duration / 2);
       const fadeOut = loop ? 0 : Math.min(module.fadeOut, buffer.duration / 2);
       source.buffer = buffer;
@@ -2644,6 +2683,7 @@ class AudioDeck {
       source.addEventListener('ended', () => {
         const current = this.channels.get(module.channel) === voice;
         if (current) this.channels.delete(module.channel);
+        if (persistent && epoch === this.epoch) this.permanent.delete(module);
         this.voices.delete(voice);
         source.disconnect();
         gain.disconnect();
@@ -2652,11 +2692,16 @@ class AudioDeck {
         }
       }, { once: true });
       source.start(now);
+      if (persistent && following.length) this.followAfterCycle(module, following, ticket, now + buffer.duration);
       const nextAsset = following.length ? project.assets.get(following[0].asset) : null;
       if (nextAsset) void this.buffer(nextAsset).catch(() => {});
     } catch (error) {
       if (epoch !== this.epoch || (track && this.pending.get(module.channel) !== ticket)) return;
       if (track) this.pending.delete(module.channel);
+      if (persistent) {
+        this.permanent.delete(module);
+        if (this.deferred.get(module.channel) === ticket) this.cancelDeferred(module.channel);
+      }
       console.warn(error);
       if (mode === 'play') showPlayHint(`Son indisponible · ${asset.name}`);
       else announce(`Ce navigateur n’a pas pu lire « ${asset.name} ».`);
@@ -2728,27 +2773,42 @@ function playVisual(module) {
 }
 
 function applyModules(modules) {
-  const tracks = new Map();
+  const lastAtChannel = new Map();
+  const regular = new Map();
+  const queues = new Set();
+  function cancelRegular(channel) {
+    queues.delete(regular.get(channel));
+    regular.delete(channel);
+    lastAtChannel.delete(channel);
+  }
   for (const module of modules) {
     if (visualKinds.has(module.kind)) playVisual(module);
     else if (module.kind === 'music') {
-      const queue = tracks.get(module.channel);
+      const queue = lastAtChannel.get(module.channel);
       if (module.start === 'after' && queue) queue.push(module);
-      else tracks.set(module.channel, [module]);
+      else {
+        if (!module.permanent) cancelRegular(module.channel);
+        const next = [module];
+        if (!module.permanent) regular.set(module.channel, next);
+        lastAtChannel.set(module.channel, next);
+        queues.add(next);
+      }
     } else {
       if (module.kind === 'stop') {
-        if (module.channel === 'all') tracks.clear();
-        else tracks.delete(module.channel);
+        if (module.channel === 'all') {
+          cancelRegular('music');
+          cancelRegular('ambience');
+        } else cancelRegular(module.channel);
       }
       void deck.play(module);
     }
   }
-  let hasSequence = false;
-  for (const [first, ...following] of tracks.values()) {
+  let manualPreviewStop = false;
+  for (const [first, ...following] of queues) {
     void deck.play(first, false, following);
-    hasSequence ||= Boolean(following.length);
+    manualPreviewStop ||= first.permanent || Boolean(following.length);
   }
-  return hasSequence;
+  return manualPreviewStop;
 }
 
 function stopPreview() {
@@ -2769,12 +2829,12 @@ function previewAt(cue) {
   const surface = pages[cue.page - 1];
   const relative = surface.element.offsetTop + surface.element.offsetHeight * cue.position / positionMax - scroll.scrollTop;
   if (relative < 0 || relative > scroll.clientHeight * .95) goToPage(cue.page, cue.position, true);
-  const hasSequence = applyModules(modules);
+  const manualPreviewStop = applyModules(modules);
   previewRunning = true;
   $('preview-cue').textContent = 'Arrêter l’aperçu';
   announce(`Aperçu · ${modules.length} ${modules.length === 1 ? 'module' : 'modules'}`);
   const duration = Math.max(6500, ...modules.map((module) => (module.duration ?? 0) * 1000));
-  if (!hasSequence) previewTimer = setTimeout(stopPreview, duration);
+  if (!manualPreviewStop) previewTimer = setTimeout(stopPreview, duration);
 }
 
 function locationKey({ page, position }) { return (page - 1) * positionMax + position; }
@@ -2795,7 +2855,8 @@ function restoreLoops(key) {
     if (point > key) break;
     for (const module of modules) {
       if (module.kind === 'music') {
-        wanted.set(module.channel, module);
+        if (!module.permanent || module.start === 'after') wanted.set(module.channel, module);
+        else if (!deck.permanent.has(module)) void deck.play(module, true);
       } else if (module.kind === 'stop') {
         if (module.channel === 'all') wanted.clear();
         else wanted.delete(module.channel);
@@ -2804,12 +2865,13 @@ function restoreLoops(key) {
   }
   for (const channel of ['music', 'ambience']) {
     const module = wanted.get(channel);
+    if (deck.deferred.has(channel) && deck.deferred.get(channel).last === module) continue;
     if (deck.pending.has(channel) && deck.pending.get(channel).last === module) continue;
     if (deck.channels.get(channel)?.last === module) {
       deck.pending.delete(channel);
       continue;
     }
-    if (module?.loop) void deck.play(module, true);
+    if (module?.loop && !module.permanent) void deck.play(module, true);
     else deck.stopChannel(channel, .25);
   }
 }
@@ -3084,7 +3146,8 @@ function describeModule(module) {
   if (module.kind === 'stop') return channels[module.channel];
   const name = project.assets.get(module.asset)?.name ?? 'Piste audio';
   const details = [name];
-  if (module.loop) details.push('Boucle');
+  if (module.permanent) details.push('Boucle permanente');
+  else if (module.loop) details.push('Boucle');
   if (module.start === 'after') details.push('Après la piste précédente');
   return details.join(' · ');
 }
@@ -3159,14 +3222,24 @@ function buildModuleFields(kind, existing) {
     inputField(fields, tracks.length ? 'Ou importer un son' : 'Importer un son', 'module-file', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.aac,.flac,.opus' }, 'wide');
     if (kind === 'music') {
       selectField(fields, 'Piste', 'module-channel', [['music', 'Musique'], ['ambience', 'Ambiance']], stored.channel ?? 'music');
-      inputField(fields, 'En boucle', 'module-loop', { type: 'checkbox', checked: stored.loop !== false }, 'check');
+      const loop = inputField(fields, 'En boucle', 'module-loop', { type: 'checkbox', checked: stored.loop !== false, disabled: Boolean(stored.permanent) }, 'check');
+      const permanent = inputField(fields, 'Boucle permanente', 'module-permanent', { type: 'checkbox', checked: Boolean(stored.permanent) }, 'check wide');
       const start = selectField(fields, 'Déclenchement', 'module-start', [['cue', 'Avec le repère'], ['after', 'Après la piste précédente']], stored.start ?? 'cue', 'wide');
       const hint = document.createElement('p');
       hint.className = 'hint wide';
-      hint.textContent = 'La piste précédente au même endroit joue une fois, puis celle-ci démarre.';
+      hint.textContent = 'Cette piste démarre après un tour de la piste précédente au même endroit.';
       hint.hidden = start.value !== 'after';
       start.addEventListener('change', () => { hint.hidden = start.value !== 'after'; });
-      fields.append(hint);
+      const permanentHint = document.createElement('p');
+      permanentHint.className = 'hint wide';
+      permanentHint.textContent = 'Cette piste tourne en fond jusqu’à la sortie de la lecture.';
+      permanentHint.hidden = !permanent.checked;
+      permanent.addEventListener('change', () => {
+        loop.disabled = permanent.checked;
+        if (permanent.checked) loop.checked = true;
+        permanentHint.hidden = !permanent.checked;
+      });
+      fields.append(hint, permanentHint);
     }
     field('Volume (%)', 'module-volume', stored.volume ?? 72, 0, 100);
     field('Entrée (s)', 'module-fade-in', stored.fadeIn ?? (kind === 'music' ? 1.5 : 0), 0, 15, .05);
@@ -3203,6 +3276,7 @@ async function applyModule(event) {
   const editing = cue.modules.find((module) => module.id === editingModuleId);
   const draft = {
     id: editing?.id ?? newId(), kind, channel: $('module-channel')?.value, loop: $('module-loop')?.checked,
+    permanent: $('module-permanent')?.checked,
     start: $('module-start')?.value,
     color: $('module-color')?.value, duration: $('module-duration')?.valueAsNumber, intensity: $('module-intensity')?.valueAsNumber,
     volume: $('module-volume')?.valueAsNumber, fadeIn: $('module-fade-in')?.valueAsNumber, fadeOut: $('module-fade-out')?.valueAsNumber,
