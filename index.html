@@ -2044,6 +2044,7 @@ function normalizedModule(item, importMode = true) {
   if (typeof item.asset !== 'string') throw new Error('Une piste sonore est manquante.');
   return {
     id, kind, asset: item.asset, channel, loop: kind === 'music' && item.loop !== false,
+    start: kind === 'music' && item.start === 'after' ? 'after' : 'cue',
     volume: numberIn(item.volume, 0, 100, 72), fadeIn: numberIn(item.fadeIn, 0, 15, kind === 'music' ? 1.5 : 0),
     fadeOut: numberIn(item.fadeOut, 0, 15, kind === 'music' ? 1.5 : 0),
   };
@@ -2602,7 +2603,7 @@ class AudioDeck {
     if (clearCache) this.cache.clear();
   }
 
-  async play(module, restored = false) {
+  async play(module, restored = false, following = []) {
     if (module.kind === 'stop') {
       if (module.channel === 'all') {
         this.stopChannel('music', module.fadeOut);
@@ -2614,7 +2615,8 @@ class AudioDeck {
     if (!asset) return;
     const epoch = this.epoch;
     const track = module.kind === 'music';
-    const ticket = { module };
+    const last = following.at(-1) ?? module;
+    const ticket = { last };
     if (track) this.pending.set(module.channel, ticket);
     try {
       const buffer = await this.buffer(asset);
@@ -2624,10 +2626,11 @@ class AudioDeck {
       const gain = this.context.createGain();
       const now = this.context.currentTime;
       const level = module.volume / 100;
-      const fadeIn = Math.min(restored ? .35 : module.fadeIn, module.loop ? 15 : buffer.duration / 2);
-      const fadeOut = !module.loop ? Math.min(module.fadeOut, buffer.duration / 2) : 0;
+      const loop = module.loop && !following.length;
+      const fadeIn = Math.min(restored ? .35 : module.fadeIn, loop ? 15 : buffer.duration / 2);
+      const fadeOut = loop ? 0 : Math.min(module.fadeOut, buffer.duration / 2);
       source.buffer = buffer;
-      source.loop = module.loop;
+      source.loop = loop;
       source.connect(gain).connect(this.master);
       gain.gain.setValueAtTime(fadeIn ? 0 : level, now);
       if (fadeIn) gain.gain.linearRampToValueAtTime(level, now + fadeIn);
@@ -2635,16 +2638,22 @@ class AudioDeck {
         gain.gain.setValueAtTime(level, now + buffer.duration - fadeOut);
         gain.gain.linearRampToValueAtTime(0, now + buffer.duration);
       }
-      const voice = { source, gain, module };
+      const voice = { source, gain, module, last };
       this.voices.add(voice);
       if (track) this.channels.set(module.channel, voice);
       source.addEventListener('ended', () => {
-        if (this.channels.get(module.channel) === voice) this.channels.delete(module.channel);
+        const current = this.channels.get(module.channel) === voice;
+        if (current) this.channels.delete(module.channel);
         this.voices.delete(voice);
         source.disconnect();
         gain.disconnect();
+        if (current && following.length && epoch === this.epoch && !this.pending.has(module.channel)) {
+          void this.play(following[0], false, following.slice(1));
+        }
       }, { once: true });
       source.start(now);
+      const nextAsset = following.length ? project.assets.get(following[0].asset) : null;
+      if (nextAsset) void this.buffer(nextAsset).catch(() => {});
     } catch (error) {
       if (epoch !== this.epoch || (track && this.pending.get(module.channel) !== ticket)) return;
       if (track) this.pending.delete(module.channel);
@@ -2666,6 +2675,7 @@ let playbackRevision = 0;
 let hintTimer;
 let controlTimer;
 let previewTimer;
+let previewRunning = false;
 
 function keepAnimation(animation, element = null) {
   animations.add(animation);
@@ -2718,27 +2728,53 @@ function playVisual(module) {
 }
 
 function applyModules(modules) {
+  const tracks = new Map();
   for (const module of modules) {
     if (visualKinds.has(module.kind)) playVisual(module);
-    else void deck.play(module);
+    else if (module.kind === 'music') {
+      const queue = tracks.get(module.channel);
+      if (module.start === 'after' && queue) queue.push(module);
+      else tracks.set(module.channel, [module]);
+    } else {
+      if (module.kind === 'stop') {
+        if (module.channel === 'all') tracks.clear();
+        else tracks.delete(module.channel);
+      }
+      void deck.play(module);
+    }
   }
+  let hasSequence = false;
+  for (const [first, ...following] of tracks.values()) {
+    void deck.play(first, false, following);
+    hasSequence ||= Boolean(following.length);
+  }
+  return hasSequence;
+}
+
+function stopPreview() {
+  clearTimeout(previewTimer);
+  previewRunning = false;
+  $('preview-cue').textContent = 'Tester à cet endroit';
+  deck.stopAll();
+  clearVisuals();
 }
 
 function previewAt(cue) {
+  if (previewRunning) { stopPreview(); announce('Aperçu arrêté.'); return; }
   deck.unlock();
-  clearTimeout(previewTimer);
-  deck.stopAll();
-  clearVisuals();
+  stopPreview();
   const modules = orderedCues().filter((item) => item.page === cue.page && item.position === cue.position)
     .flatMap((item) => item.modules);
   if (!modules.length) { announce('Ajoute un module à cet endroit pour le tester.'); return; }
   const surface = pages[cue.page - 1];
   const relative = surface.element.offsetTop + surface.element.offsetHeight * cue.position / positionMax - scroll.scrollTop;
   if (relative < 0 || relative > scroll.clientHeight * .95) goToPage(cue.page, cue.position, true);
-  applyModules(modules);
+  const hasSequence = applyModules(modules);
+  previewRunning = true;
+  $('preview-cue').textContent = 'Arrêter l’aperçu';
   announce(`Aperçu · ${modules.length} ${modules.length === 1 ? 'module' : 'modules'}`);
   const duration = Math.max(6500, ...modules.map((module) => (module.duration ?? 0) * 1000));
-  previewTimer = setTimeout(() => deck.stopAll(), duration);
+  if (!hasSequence) previewTimer = setTimeout(stopPreview, duration);
 }
 
 function locationKey({ page, position }) { return (page - 1) * positionMax + position; }
@@ -2759,8 +2795,7 @@ function restoreLoops(key) {
     if (point > key) break;
     for (const module of modules) {
       if (module.kind === 'music') {
-        if (module.loop) wanted.set(module.channel, module);
-        else wanted.delete(module.channel);
+        wanted.set(module.channel, module);
       } else if (module.kind === 'stop') {
         if (module.channel === 'all') wanted.clear();
         else wanted.delete(module.channel);
@@ -2769,12 +2804,12 @@ function restoreLoops(key) {
   }
   for (const channel of ['music', 'ambience']) {
     const module = wanted.get(channel);
-    if (deck.pending.has(channel) && deck.pending.get(channel).module === module) continue;
-    if (deck.channels.get(channel)?.module === module) {
+    if (deck.pending.has(channel) && deck.pending.get(channel).last === module) continue;
+    if (deck.channels.get(channel)?.last === module) {
       deck.pending.delete(channel);
       continue;
     }
-    if (module) void deck.play(module, true);
+    if (module?.loop) void deck.play(module, true);
     else deck.stopChannel(channel, .25);
   }
 }
@@ -2822,9 +2857,7 @@ function startPlayback() {
   const start = readAnchor();
   const fromTop = scroll.scrollTop < 3;
   previousMode = mode;
-  clearTimeout(previewTimer);
-  deck.stopAll();
-  clearVisuals();
+  stopPreview();
   closeSearch();
   stopPicking();
   deck.unlock();
@@ -3015,9 +3048,7 @@ function applyEditorMode(anchor = readAnchor()) {
 
 function switchEditor() {
   if (busy || !project) return;
-  clearTimeout(previewTimer);
-  deck.stopAll();
-  clearVisuals();
+  stopPreview();
   const anchor = readAnchor();
   mode = mode === 'editor' ? 'reader' : 'editor';
   applyEditorMode(anchor);
@@ -3052,7 +3083,10 @@ function describeModule(module) {
   const channels = { music: 'Musique', ambience: 'Ambiance', all: 'Toutes les pistes' };
   if (module.kind === 'stop') return channels[module.channel];
   const name = project.assets.get(module.asset)?.name ?? 'Piste audio';
-  return module.loop ? `${name} · Boucle` : name;
+  const details = [name];
+  if (module.loop) details.push('Boucle');
+  if (module.start === 'after') details.push('Après la piste précédente');
+  return details.join(' · ');
 }
 
 function refreshModuleList() {
@@ -3101,6 +3135,7 @@ function selectField(container, caption, id, choices, value = '', classes = '') 
   select.value = value;
   label.append(caption, select);
   container.append(label);
+  return select;
 }
 
 function buildModuleFields(kind, existing) {
@@ -3125,6 +3160,13 @@ function buildModuleFields(kind, existing) {
     if (kind === 'music') {
       selectField(fields, 'Piste', 'module-channel', [['music', 'Musique'], ['ambience', 'Ambiance']], stored.channel ?? 'music');
       inputField(fields, 'En boucle', 'module-loop', { type: 'checkbox', checked: stored.loop !== false }, 'check');
+      const start = selectField(fields, 'Déclenchement', 'module-start', [['cue', 'Avec le repère'], ['after', 'Après la piste précédente']], stored.start ?? 'cue', 'wide');
+      const hint = document.createElement('p');
+      hint.className = 'hint wide';
+      hint.textContent = 'La piste précédente au même endroit joue une fois, puis celle-ci démarre.';
+      hint.hidden = start.value !== 'after';
+      start.addEventListener('change', () => { hint.hidden = start.value !== 'after'; });
+      fields.append(hint);
     }
     field('Volume (%)', 'module-volume', stored.volume ?? 72, 0, 100);
     field('Entrée (s)', 'module-fade-in', stored.fadeIn ?? (kind === 'music' ? 1.5 : 0), 0, 15, .05);
@@ -3161,6 +3203,7 @@ async function applyModule(event) {
   const editing = cue.modules.find((module) => module.id === editingModuleId);
   const draft = {
     id: editing?.id ?? newId(), kind, channel: $('module-channel')?.value, loop: $('module-loop')?.checked,
+    start: $('module-start')?.value,
     color: $('module-color')?.value, duration: $('module-duration')?.valueAsNumber, intensity: $('module-intensity')?.valueAsNumber,
     volume: $('module-volume')?.valueAsNumber, fadeIn: $('module-fade-in')?.valueAsNumber, fadeOut: $('module-fade-out')?.valueAsNumber,
     asset: $('module-track')?.value,
@@ -3249,9 +3292,8 @@ async function loadDocument(read, editOnOpen = false) {
     const first = await document.getPage(1);
     if (next.cues.some((cue) => cue.page > document.numPages)) throw new Error('Un repère pointe vers une page absente du PDF.');
     const previous = loadingTask;
-    clearTimeout(previewTimer);
+    stopPreview();
     deck.stopAll(true);
-    clearVisuals();
     closeSearch();
     project = next;
     pdfjs = library;
