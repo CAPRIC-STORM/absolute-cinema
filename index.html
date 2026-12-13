@@ -100,6 +100,8 @@ body.has-document{height:100dvh;overflow:hidden}
 .cue-header input{width:100%}
 .modules{margin-bottom:11px}
 .modules li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px}
+.module-controls{display:flex;align-items:center}
+.module-controls .icon-button{font-size:.93rem;min-width:24px;padding-inline:4px}
 .module-name{text-align:left;font-size:.8rem;background:#241a18;border-color:#433629;overflow-wrap:anywhere}
 .module-name[aria-pressed=true]{border-color:#b78f55}
 .module-form{display:grid;gap:7px}
@@ -117,6 +119,7 @@ body.has-document{height:100dvh;overflow:hidden}
 .preferences input[type=range]{width:100px}
 .effects{position:absolute;z-index:6;inset:0;pointer-events:none;overflow:hidden}
 .fx-layer{position:absolute;inset:0;pointer-events:none}
+.fx-layer.vhs{background:repeating-linear-gradient(180deg,#120e19c0 0 2px,transparent 2px 5px),linear-gradient(180deg,#8dcce529,transparent 33%,#d89c662f 70%,transparent);mix-blend-mode:multiply}
 .reader.playing{position:fixed;inset:0;width:100%;height:100%;z-index:15;background:radial-gradient(ellipse at 50% 0,#201c23,#0b090d 77%)}
 .reader.playing .toolbar{position:absolute;top:0;left:0;right:0;opacity:0;transform:translateY(-55%);transition:opacity .2s,transform .2s;pointer-events:none}
 .reader.playing.controls-visible .toolbar,.reader.playing .toolbar:focus-within{opacity:1;transform:none;pointer-events:auto}
@@ -265,6 +268,7 @@ body.has-document{height:100dvh;overflow:hidden}
         <div id="module-fields"></div>
         <div class="actions compact">
           <button class="primary" type="submit" id="apply-module">Appliquer le module</button>
+          <button class="ghost" type="button" id="duplicate-module" hidden>Dupliquer</button>
           <button class="ghost" type="button" id="cancel-module" hidden>Annuler</button>
         </div>
       </form>
@@ -1941,12 +1945,14 @@ const reader = $('reader');
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const positionMax = 10000;
 const moduleNames = Object.freeze({
-  music: 'Musique ou ambiance', sound: 'Bruitage', stop: 'Arrêter une piste',
+  music: 'Musique ou ambiance', sound: 'Bruitage', volume: 'Changer le volume', stop: 'Arrêter une piste',
   flash: 'Flash coloré', black: 'Fondu au noir', reveal: 'Sortie du noir',
   shake: 'Tremblement de la page', vignette: 'Vignette', tint: 'Voile coloré',
+  blur: 'Flou bref', vhs: 'Lignes VHS',
 });
-const visualKinds = new Set(['flash', 'black', 'reveal', 'shake', 'vignette', 'tint']);
+const visualKinds = new Set(['flash', 'black', 'reveal', 'shake', 'vignette', 'tint', 'blur', 'vhs']);
 const colorKinds = new Set(['flash', 'tint', 'vignette']);
+const volumeTracks = Object.freeze({ music: 'Musique', ambience: 'Ambiance', sound: 'Bruitages', permanent: 'Boucles permanentes' });
 let project;
 let loadingTask;
 let pdf;
@@ -1982,6 +1988,7 @@ function newId() {
 function clamp(number, min, max) { return Math.max(min, Math.min(max, number)); }
 function numberIn(value, min, max, initial) { return Number.isFinite(value) ? clamp(value, min, max) : initial; }
 function colorValue(value, initial = '#ffffff') { return /^#[a-f\d]{6}$/i.test(value ?? '') ? value : initial; }
+function volumeScope(channel) { return channel === 'all' ? Object.keys(volumeTracks) : [channel]; }
 function safeDownloadName(name, extension) {
   const base = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').trim().slice(0, 105).replace(/[. ]+$/g, '');
   return `${base || 'Absolute Cinema'}${extension}`;
@@ -2038,6 +2045,11 @@ function normalizedModule(item, importMode = true) {
     id, kind, color: colorValue(item.color, kind === 'vignette' ? '#000000' : '#ffffff'),
     duration: numberIn(item.duration, .15, 12, kind === 'flash' ? .45 : 1.25),
     intensity: numberIn(item.intensity, 0, 100, kind === 'flash' ? 65 : 82),
+    delay: numberIn(item.delay, 0, 15, 0),
+  };
+  if (kind === 'volume') return {
+    id, kind, channel: Object.hasOwn(volumeTracks, item.channel) ? item.channel : 'all',
+    volume: numberIn(item.volume, 0, 100, 45), duration: numberIn(item.duration, 0, 15, 1.5),
   };
   const channel = item.channel === 'ambience' || (kind === 'stop' && item.channel === 'all') ? item.channel : 'music';
   if (kind === 'stop') return { id, kind, channel, fadeOut: numberIn(item.fadeOut, 0, 15, 1.2) };
@@ -2046,6 +2058,7 @@ function normalizedModule(item, importMode = true) {
   return {
     id, kind, asset: item.asset, channel, permanent, loop: permanent || (kind === 'music' && item.loop !== false),
     start: kind === 'music' && item.start === 'after' ? 'after' : 'cue',
+    delay: kind === 'sound' ? numberIn(item.delay, 0, 15, 0) : 0,
     volume: numberIn(item.volume, 0, 100, 72), fadeIn: numberIn(item.fadeIn, 0, 15, kind === 'music' ? 1.5 : 0),
     fadeOut: numberIn(item.fadeOut, 0, 15, kind === 'music' ? 1.5 : 0),
   };
@@ -2389,7 +2402,7 @@ function refreshLayout(anchor = readAnchor(), synchronize = true) {
     if (surface.visible) void renderSurface(surface);
   }
   resizing = false;
-  if (mode === 'play' && synchronize) resetPlaybackPosition();
+  if (mode === 'play' && synchronize) resetPlaybackPosition(false);
   setPageIndicator(readAnchor().page);
 }
 
@@ -2415,7 +2428,11 @@ function goToPage(number, position = 0, useReadingLine = false) {
   putAnchor({ page, position }, useReadingLine);
   setPageIndicator(page);
   $('page-number').value = page;
-  if (mode === 'play') resetPlaybackPosition();
+  if (mode === 'play') {
+    cancelScheduledEffects();
+    clearVisuals();
+    resetPlaybackPosition();
+  }
   void renderSurface(pages[page - 1], true);
 }
 
@@ -2532,6 +2549,7 @@ function closeSearch() {
 class AudioDeck {
   context = null;
   master = null;
+  buses = new Map();
   cache = new Map();
   channels = new Map();
   pending = new Map();
@@ -2547,6 +2565,11 @@ class AudioDeck {
     this.master = this.context.createGain();
     this.master.connect(this.context.destination);
     this.master.gain.value = this.muted ? 0 : Number($('volume').value) / 100;
+    for (const channel of Object.keys(volumeTracks)) {
+      const node = this.context.createGain();
+      node.connect(this.master);
+      this.buses.set(channel, { node, target: 1 });
+    }
   }
 
   unlock() {
@@ -2573,17 +2596,33 @@ class AudioDeck {
     return this.cache.get(asset);
   }
 
+  holdGain(gain, now) {
+    if (gain.cancelAndHoldAtTime) gain.cancelAndHoldAtTime(now);
+    else {
+      const value = gain.value;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(value, now);
+    }
+  }
+
+  setLevel(channel, percent, duration) {
+    const bus = this.buses.get(channel);
+    const level = percent / 100;
+    if (!bus || bus.target === level) return;
+    bus.target = level;
+    const now = this.context.currentTime;
+    const gain = bus.node.gain;
+    this.holdGain(gain, now);
+    if (duration) gain.linearRampToValueAtTime(level, now + duration);
+    else gain.setValueAtTime(level, now);
+  }
+
   fade(voice, duration) {
     const now = this.context.currentTime;
     const gain = voice.gain.gain;
     try {
       if (duration > 0) {
-        if (gain.cancelAndHoldAtTime) gain.cancelAndHoldAtTime(now);
-        else {
-          const value = gain.value;
-          gain.cancelScheduledValues(now);
-          gain.setValueAtTime(value, now);
-        }
+        this.holdGain(gain, now);
         gain.linearRampToValueAtTime(0, now + duration);
       }
       voice.source.stop(now + duration);
@@ -2606,6 +2645,12 @@ class AudioDeck {
     this.permanent.clear();
     for (const channel of this.deferred.keys()) this.cancelDeferred(channel);
     for (const voice of this.voices) this.fade(voice, 0);
+    for (const bus of this.buses.values()) {
+      const now = this.context.currentTime;
+      bus.node.gain.cancelScheduledValues(now);
+      bus.node.gain.setValueAtTime(1, now);
+      bus.target = 1;
+    }
     if (clearCache) this.cache.clear();
   }
 
@@ -2670,7 +2715,8 @@ class AudioDeck {
       const fadeOut = loop ? 0 : Math.min(module.fadeOut, buffer.duration / 2);
       source.buffer = buffer;
       source.loop = loop;
-      source.connect(gain).connect(this.master);
+      const channel = persistent ? 'permanent' : (track ? module.channel : 'sound');
+      source.connect(gain).connect(this.buses.get(channel).node);
       gain.gain.setValueAtTime(fadeIn ? 0 : level, now);
       if (fadeIn) gain.gain.linearRampToValueAtTime(level, now + fadeIn);
       if (fadeOut) {
@@ -2711,6 +2757,7 @@ class AudioDeck {
 
 const deck = new AudioDeck();
 const animations = new Set();
+const scheduledEffects = new Map();
 let lastFlash = -Infinity;
 let timeline = [];
 let lastReading = null;
@@ -2740,6 +2787,17 @@ function playVisual(module) {
   const strength = module.intensity / 100;
   const duration = module.duration * 1000;
   if (!strength) return;
+  if (module.kind === 'blur') {
+    const bottom = scroll.scrollTop + scroll.clientHeight;
+    for (const { element } of pages) {
+      const top = element.offsetTop;
+      if (top > bottom) break;
+      if (top + element.offsetHeight < scroll.scrollTop) continue;
+      const frames = [{ filter: 'blur(0px)' }, { filter: `blur(${strength * 7}px)` }, { filter: 'blur(0px)' }];
+      keepAnimation(element.animate(frames, { duration, easing: 'ease-in-out' }));
+    }
+    return;
+  }
   if (module.kind === 'shake') {
     const shift = strength * 15;
     const frames = [0, -1, .85, -.52, .4, -.2, 0].map((value) => ({
@@ -2751,7 +2809,8 @@ function playVisual(module) {
   }
   const overlay = document.createElement('div');
   overlay.className = 'fx-layer';
-  overlay.style.background = module.kind === 'vignette'
+  if (module.kind === 'vhs') overlay.classList.add('vhs');
+  else overlay.style.background = module.kind === 'vignette'
     ? `radial-gradient(ellipse at center, transparent 40%, ${module.color} 98%)`
     : (module.kind === 'black' || module.kind === 'reveal' ? '#000000' : module.color);
   let frames;
@@ -2772,7 +2831,28 @@ function playVisual(module) {
   keepAnimation(overlay.animate(frames, { duration: time, easing: 'ease-in-out' }), overlay);
 }
 
-function applyModules(modules) {
+function playTransient(module, point) {
+  const play = () => {
+    if (visualKinds.has(module.kind)) playVisual(module);
+    else void deck.play(module);
+  };
+  if (!module.delay) { play(); return; }
+  const timer = setTimeout(() => {
+    scheduledEffects.delete(timer);
+    play();
+  }, module.delay * 1000);
+  scheduledEffects.set(timer, point);
+}
+
+function cancelScheduledEffects(after = null) {
+  for (const [timer, point] of scheduledEffects) {
+    if (after !== null && (point === null || point <= after)) continue;
+    clearTimeout(timer);
+    scheduledEffects.delete(timer);
+  }
+}
+
+function applyModules(modules, point = null) {
   const lastAtChannel = new Map();
   const regular = new Map();
   const queues = new Set();
@@ -2782,8 +2862,10 @@ function applyModules(modules) {
     lastAtChannel.delete(channel);
   }
   for (const module of modules) {
-    if (visualKinds.has(module.kind)) playVisual(module);
-    else if (module.kind === 'music') {
+    if (visualKinds.has(module.kind) || module.kind === 'sound') playTransient(module, point);
+    else if (module.kind === 'volume') {
+      for (const channel of volumeScope(module.channel)) deck.setLevel(channel, module.volume, module.duration);
+    } else if (module.kind === 'music') {
       const queue = lastAtChannel.get(module.channel);
       if (module.start === 'after' && queue) queue.push(module);
       else {
@@ -2815,6 +2897,7 @@ function stopPreview() {
   clearTimeout(previewTimer);
   previewRunning = false;
   $('preview-cue').textContent = 'Tester à cet endroit';
+  cancelScheduledEffects();
   deck.stopAll();
   clearVisuals();
 }
@@ -2833,7 +2916,7 @@ function previewAt(cue) {
   previewRunning = true;
   $('preview-cue').textContent = 'Arrêter l’aperçu';
   announce(`Aperçu · ${modules.length} ${modules.length === 1 ? 'module' : 'modules'}`);
-  const duration = Math.max(6500, ...modules.map((module) => (module.duration ?? 0) * 1000));
+  const duration = Math.max(...modules.map((module) => (module.delay ?? 0) * 1000 + Math.max(6500, (module.duration ?? 0) * 1000)));
   if (!manualPreviewStop) previewTimer = setTimeout(stopPreview, duration);
 }
 
@@ -2851,6 +2934,7 @@ function buildTimeline() {
 
 function restoreLoops(key) {
   const wanted = new Map();
+  const levels = new Map(Object.keys(volumeTracks).map((channel) => [channel, 100]));
   for (const [point, modules] of timeline) {
     if (point > key) break;
     for (const module of modules) {
@@ -2860,9 +2944,12 @@ function restoreLoops(key) {
       } else if (module.kind === 'stop') {
         if (module.channel === 'all') wanted.clear();
         else wanted.delete(module.channel);
+      } else if (module.kind === 'volume') {
+        for (const channel of volumeScope(module.channel)) levels.set(channel, module.volume);
       }
     }
   }
+  for (const [channel, level] of levels) deck.setLevel(channel, level, .25);
   for (const channel of ['music', 'ambience']) {
     const module = wanted.get(channel);
     if (deck.deferred.has(channel) && deck.deferred.get(channel).last === module) continue;
@@ -2889,11 +2976,13 @@ function onPlaybackScroll() {
   if (previous.key === current.key) return;
   lastReading = current;
   const crossed = timeline.filter(([key]) => key > previous.key && key <= current.key);
-  if (current.key < previous.key || Math.abs(current.top - previous.top) > scroll.clientHeight * .9 || crossed.length > 4) {
+  const jumped = Math.abs(current.top - previous.top) > scroll.clientHeight * .9 || crossed.length > 4;
+  if (jumped || current.key < previous.key) {
+    cancelScheduledEffects(jumped ? null : current.key);
     restoreLoops(current.key);
     return;
   }
-  for (const [, modules] of crossed) applyModules(modules);
+  for (const [key, modules] of crossed) applyModules(modules, key);
 }
 
 function showPlayHint(message = 'Échap pour quitter le plein écran') {
@@ -2947,7 +3036,7 @@ function startPlayback() {
   resetPlaybackPosition(!fromTop);
   if (fromTop) {
     const beginning = timeline.find(([key]) => key === 0);
-    if (beginning) applyModules(beginning[1]);
+    if (beginning) applyModules(beginning[1], 0);
   }
 }
 
@@ -2960,6 +3049,7 @@ function stopPlayback() {
   lastReading = null;
   clearTimeout(controlTimer);
   clearTimeout(hintTimer);
+  cancelScheduledEffects();
   clearVisuals();
   deck.stopAll();
   closeSearch();
@@ -3138,25 +3228,30 @@ function removeCue() {
 }
 
 function describeModule(module) {
+  const wait = module.delay ? ` · +${module.delay.toLocaleString('fr')} s` : '';
   if (visualKinds.has(module.kind)) {
     const duration = `${module.duration.toLocaleString('fr')} s`;
-    return colorKinds.has(module.kind) ? `${module.color} · ${duration}` : duration;
+    return (colorKinds.has(module.kind) ? `${module.color} · ${duration}` : duration) + wait;
   }
   const channels = { music: 'Musique', ambience: 'Ambiance', all: 'Toutes les pistes' };
   if (module.kind === 'stop') return channels[module.channel];
+  if (module.kind === 'volume') {
+    const name = volumeTracks[module.channel] ?? channels.all;
+    return `${name} · ${module.volume} % · ${module.duration.toLocaleString('fr')} s`;
+  }
   const name = project.assets.get(module.asset)?.name ?? 'Piste audio';
   const details = [name];
   if (module.permanent) details.push('Boucle permanente');
   else if (module.loop) details.push('Boucle');
   if (module.start === 'after') details.push('Après la piste précédente');
-  return details.join(' · ');
+  return details.join(' · ') + wait;
 }
 
 function refreshModuleList() {
   const cue = selectedCue();
   const modules = cue?.modules ?? [];
   $('module-count').textContent = modules.length;
-  $('module-list').replaceChildren(...modules.map((module) => {
+  $('module-list').replaceChildren(...modules.map((module, index) => {
     const item = document.createElement('li');
     const edit = button(moduleNames[module.kind], 'module-name');
     edit.setAttribute('aria-pressed', String(module.id === editingModuleId));
@@ -3164,7 +3259,29 @@ function refreshModuleList() {
     details.textContent = describeModule(module);
     edit.append(details);
     edit.addEventListener('click', () => { if (!busy) setModuleForm(module); });
+    const controls = document.createElement('div');
+    controls.className = 'module-controls';
+    if (modules.length > 1) {
+      const move = (step, symbol, label) => {
+        const direction = button(symbol, 'icon-button', `${label} ${moduleNames[module.kind]}`);
+        direction.title = label;
+        direction.disabled = index + step < 0 || index + step >= modules.length;
+        direction.addEventListener('click', () => {
+          if (busy) return;
+          const nextIndex = index + step;
+          [modules[index], modules[nextIndex]] = [modules[nextIndex], modules[index]];
+          dirty = true;
+          refreshModuleList();
+          const row = $('module-list').children[nextIndex];
+          const next = row.querySelector(`button[aria-label^="${label} "]`);
+          (next.disabled ? row.querySelector('.module-name') : next).focus({ preventScroll: true });
+        });
+        return direction;
+      };
+      controls.append(move(-1, '↑', 'Monter'), move(1, '↓', 'Descendre'));
+    }
     const remove = button('×', 'icon-button', `Retirer le module ${moduleNames[module.kind]}`);
+    remove.title = 'Retirer';
     remove.addEventListener('click', () => {
       if (busy) return;
       cue.modules = cue.modules.filter((item) => item !== module);
@@ -3173,7 +3290,8 @@ function refreshModuleList() {
       else refreshModuleList();
       refreshCueList();
     });
-    item.append(edit, remove);
+    controls.append(remove);
+    item.append(edit, controls);
     return item;
   }));
 }
@@ -3213,6 +3331,15 @@ function buildModuleFields(kind, existing) {
     }
     field('Durée (s)', 'module-duration', stored.duration ?? (kind === 'flash' ? .45 : 1.25), .15, kind === 'flash' ? .9 : 12, .05);
     field('Intensité (%)', 'module-intensity', stored.intensity ?? (kind === 'flash' ? 65 : 82), 0, 100);
+    field('Délai (s)', 'module-delay', stored.delay ?? 0, 0, 15, .05);
+  } else if (kind === 'volume') {
+    selectField(fields, 'Piste', 'module-channel', [['all', 'Toutes les pistes'], ...Object.entries(volumeTracks)], stored.channel ?? 'music', 'wide');
+    field('Niveau (%)', 'module-volume', stored.volume ?? 45, 0, 100);
+    field('Transition (s)', 'module-duration', stored.duration ?? 1.5, 0, 15, .05);
+    const hint = document.createElement('p');
+    hint.className = 'hint wide';
+    hint.textContent = '100 % rétablit le volume réglé sur chaque module.';
+    fields.append(hint);
   } else if (kind === 'stop') {
     selectField(fields, 'Piste', 'module-channel', [['all', 'Toutes les pistes'], ['music', 'Musique'], ['ambience', 'Ambiance']], stored.channel ?? 'all', 'wide');
     field('Sortie (s)', 'module-fade-out', stored.fadeOut ?? 1.2, 0, 15, .05);
@@ -3244,6 +3371,7 @@ function buildModuleFields(kind, existing) {
     field('Volume (%)', 'module-volume', stored.volume ?? 72, 0, 100);
     field('Entrée (s)', 'module-fade-in', stored.fadeIn ?? (kind === 'music' ? 1.5 : 0), 0, 15, .05);
     field('Sortie (s)', 'module-fade-out', stored.fadeOut ?? (kind === 'music' ? 1.5 : 0), 0, 15, .05);
+    if (kind === 'sound') field('Délai (s)', 'module-delay', stored.delay ?? 0, 0, 15, .05);
   }
   $('module-fields').replaceChildren(fields);
 }
@@ -3254,8 +3382,23 @@ function setModuleForm(module) {
   $('module-type-label').textContent = module ? 'Modifier le module' : 'Ajouter un module';
   $('apply-module').textContent = module ? 'Appliquer les changements' : 'Appliquer le module';
   $('cancel-module').hidden = !module;
+  $('duplicate-module').hidden = !module;
   if (selectedCue()) buildModuleFields($('module-type').value, module);
   refreshModuleList();
+}
+
+function duplicateModule() {
+  if (busy) return;
+  const cue = selectedCue();
+  const index = cue?.modules.findIndex((item) => item.id === editingModuleId) ?? -1;
+  if (index === -1) return;
+  const copy = { ...cue.modules[index], id: newId() };
+  cue.modules.splice(index + 1, 0, copy);
+  dirty = true;
+  animateTape();
+  setModuleForm(copy);
+  refreshCueList();
+  announce('Module dupliqué.');
 }
 
 function animateTape() {
@@ -3279,6 +3422,7 @@ async function applyModule(event) {
     permanent: $('module-permanent')?.checked,
     start: $('module-start')?.value,
     color: $('module-color')?.value, duration: $('module-duration')?.valueAsNumber, intensity: $('module-intensity')?.valueAsNumber,
+    delay: $('module-delay')?.valueAsNumber,
     volume: $('module-volume')?.valueAsNumber, fadeIn: $('module-fade-in')?.valueAsNumber, fadeOut: $('module-fade-out')?.valueAsNumber,
     asset: $('module-track')?.value,
   };
@@ -3434,7 +3578,14 @@ const tapeImage = `data:image/jpeg;base64,${$('tape-image').textContent.trim()}`
 $('home-tape').src = tapeImage;
 $('tape-still').src = tapeImage;
 $('reduce-motion').checked = reduceMotion.matches;
-for (const [value, name] of Object.entries(moduleNames)) $('module-type').add(new Option(name, value));
+for (const [group, isVisual] of [['Son', false], ['Image', true]]) {
+  const options = document.createElement('optgroup');
+  options.label = group;
+  for (const [value, name] of Object.entries(moduleNames)) {
+    if (visualKinds.has(value) === isVisual) options.append(new Option(name, value));
+  }
+  $('module-type').append(options);
+}
 reduceMotion.addEventListener('change', (event) => syncReduceMotion(event.matches));
 $('intro-start').addEventListener('click', runIntro);
 $('intro-skip').addEventListener('click', closeIntro);
@@ -3509,6 +3660,7 @@ $('module-type').addEventListener('change', () => {
   buildModuleFields($('module-type').value, original);
 });
 $('cancel-module').addEventListener('click', () => { if (!busy) setModuleForm(); });
+$('duplicate-module').addEventListener('click', duplicateModule);
 $('module-form').addEventListener('submit', (event) => void applyModule(event));
 function syncReduceMotion(reduced) {
   $('reduce-motion').checked = reduced;
