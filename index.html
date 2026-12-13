@@ -78,8 +78,10 @@ body.has-document{height:100dvh;overflow:hidden}
 .find input{width:min(220px,43vw)}
 .find span{font-size:.7rem;min-width:38px;text-align:center;color:var(--subtle)}
 .document-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-color:#6c5351 #201b22;scrollbar-width:thin;overflow-anchor:none}
-.strip{position:relative;display:flex;flex-direction:column;align-items:center;gap:16px;min-width:100%;width:max-content;padding:15px 14px 42vh;will-change:transform}
+.strip{position:relative;display:flex;flex-direction:column;align-items:center;gap:16px;min-width:100%;width:max-content;padding:15px 14px 42vh}
 .page{position:relative;box-shadow:0 7px 24px #0007;background:#fff;flex:none;isolation:isolate}
+.page-frame,.page-content{position:absolute;inset:0}
+.page-frame{overflow:clip}
 .page canvas{display:block;position:absolute;inset:0;width:100%;height:100%;background:white}
 .page-error{margin:0;padding:15px;color:#571c19;font:15px var(--ui)}
 .markers{position:absolute;inset:0;z-index:3;pointer-events:none}
@@ -2197,10 +2199,9 @@ function readAnchor(offset = 0) {
   return { page: low + 1, position: clamp(position, 0, positionMax - 1) };
 }
 
-function readingAnchor() {
-  const offset = Math.min(scroll.clientHeight * .38, scroll.scrollTop * .82 + 15);
-  return readAnchor(offset);
-}
+function readingLineOffset() { return Math.min(scroll.clientHeight * .38, scroll.scrollTop * .82 + 15); }
+
+function readingAnchor() { return readAnchor(readingLineOffset()); }
 
 function putAnchor(at, readingLine = false) {
   const page = pages[at.page - 1];
@@ -2228,11 +2229,26 @@ function makeSurface(number, natural) {
   element.className = 'page';
   element.dataset.number = number;
   element.setAttribute('aria-label', `Page ${number}`);
+  const frame = document.createElement('div');
+  frame.className = 'page-frame';
+  const content = document.createElement('div');
+  content.className = 'page-content';
+  frame.append(content);
   const markers = document.createElement('div');
   markers.className = 'markers';
   markers.setAttribute('aria-hidden', 'true');
-  element.append(markers);
-  return { number, natural, element, markers, page: null, run: 0, width: 0, visible: false };
+  element.append(frame, markers);
+  return { number, natural, element, content, markers, page: null, run: 0, width: 0, visible: false };
+}
+
+function* visiblePageContents() {
+  const top = scroll.scrollTop;
+  const bottom = top + scroll.clientHeight;
+  for (const { element, content } of pages) {
+    const pageTop = element.offsetTop;
+    if (pageTop > bottom) break;
+    if (pageTop + element.offsetHeight >= top) yield content;
+  }
 }
 
 function setPageNatural(surface, natural) {
@@ -2356,7 +2372,7 @@ async function renderSurface(surface, force = false) {
     surface.element.style.setProperty('--total-scale-factor', viewport.scale * page.userUnit);
     surface.element.style.setProperty('--scale-round-x', '1px');
     surface.element.style.setProperty('--scale-round-y', '1px');
-    surface.element.prepend(canvas);
+    surface.content.prepend(canvas);
     const render = page.render({ canvas, viewport, transform: [ratio, 0, 0, ratio, 0, 0] });
     surface.renderTask = render;
     await render.promise;
@@ -2369,7 +2385,7 @@ async function renderSurface(surface, force = false) {
     links.className = 'links';
     surface.text = text;
     surface.links = links;
-    surface.element.append(text, links);
+    surface.content.append(text, links);
     const layer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: text, viewport });
     surface.textTask = layer;
     const [layerResult, annotations] = await Promise.allSettled([layer.render(), page.getAnnotations({ intent: 'display' })]);
@@ -2388,7 +2404,7 @@ async function renderSurface(surface, force = false) {
     message.className = 'page-error';
     message.textContent = 'Cette page n’a pas pu être affichée.';
     surface.error = message;
-    surface.element.prepend(message);
+    surface.content.prepend(message);
   }
 }
 
@@ -2761,6 +2777,8 @@ const scheduledEffects = new Map();
 let lastFlash = -Infinity;
 let timeline = [];
 let lastReading = null;
+let playedThrough = null;
+const rewindDistance = 48;
 let previousMode = 'reader';
 let nativeFullscreen = false;
 let playbackRevision = 0;
@@ -2788,23 +2806,21 @@ function playVisual(module) {
   const duration = module.duration * 1000;
   if (!strength) return;
   if (module.kind === 'blur') {
-    const bottom = scroll.scrollTop + scroll.clientHeight;
-    for (const { element } of pages) {
-      const top = element.offsetTop;
-      if (top > bottom) break;
-      if (top + element.offsetHeight < scroll.scrollTop) continue;
-      const frames = [{ filter: 'blur(0px)' }, { filter: `blur(${strength * 7}px)` }, { filter: 'blur(0px)' }];
-      keepAnimation(element.animate(frames, { duration, easing: 'ease-in-out' }));
+    const frames = [{ filter: 'blur(0px)' }, { filter: `blur(${strength * 7}px)` }, { filter: 'blur(0px)' }];
+    for (const content of visiblePageContents()) {
+      keepAnimation(content.animate(frames, { duration, easing: 'ease-in-out' }));
     }
     return;
   }
   if (module.kind === 'shake') {
     const shift = strength * 15;
     const frames = [0, -1, .85, -.52, .4, -.2, 0].map((value) => ({
-      transform: `translate(${shift * value}px, ${-shift * value * .28}px)`,
+      transform: `translateX(${shift * value}px)`,
       composite: 'add',
     }));
-    keepAnimation(strip.animate(frames, { duration, easing: 'ease-out' }));
+    for (const content of visiblePageContents()) {
+      keepAnimation(content.animate(frames, { duration, easing: 'ease-out' }));
+    }
     return;
   }
   const overlay = document.createElement('div');
@@ -2966,23 +2982,40 @@ function restoreLoops(key) {
 function resetPlaybackPosition(restore = true) {
   if (mode !== 'play') return;
   lastReading = { key: locationKey(readingAnchor()), top: scroll.scrollTop };
-  if (restore) restoreLoops(lastReading.key);
+  playedThrough = restore || playedThrough === null ? lastReading.key : Math.max(playedThrough, lastReading.key);
+  if (restore) restoreLoops(playedThrough);
 }
 
 function onPlaybackScroll() {
   const current = { key: locationKey(readingAnchor()), top: scroll.scrollTop };
   const previous = lastReading;
   if (!previous) { resetPlaybackPosition(); return; }
-  if (previous.key === current.key) return;
   lastReading = current;
+  if (previous.key === current.key) return;
   const crossed = timeline.filter(([key]) => key > previous.key && key <= current.key);
   const jumped = Math.abs(current.top - previous.top) > scroll.clientHeight * .9 || crossed.length > 4;
-  if (jumped || current.key < previous.key) {
-    cancelScheduledEffects(jumped ? null : current.key);
-    restoreLoops(current.key);
+  if (jumped) {
+    cancelScheduledEffects();
+    resetPlaybackPosition();
     return;
   }
-  for (const [key, modules] of crossed) applyModules(modules, key);
+  if (current.key < previous.key) {
+    const rearm = locationKey(readAnchor(readingLineOffset() + rewindDistance));
+    if (rearm < playedThrough) {
+      const crossedBack = timeline.some(([key]) => key > rearm && key <= playedThrough);
+      playedThrough = rearm;
+      if (crossedBack) {
+        cancelScheduledEffects(rearm);
+        restoreLoops(rearm);
+      }
+    }
+    return;
+  }
+  const previousTrigger = playedThrough;
+  playedThrough = Math.max(previousTrigger, current.key);
+  for (const [key, modules] of crossed) {
+    if (key > previousTrigger) applyModules(modules, key);
+  }
 }
 
 function showPlayHint(message = 'Échap pour quitter le plein écran') {
@@ -3013,6 +3046,7 @@ function startPlayback() {
   stopPicking();
   deck.unlock();
   timeline = buildTimeline();
+  playedThrough = null;
   const revision = ++playbackRevision;
   mode = 'play';
   nativeFullscreen = false;
@@ -3047,6 +3081,7 @@ function stopPlayback() {
   mode = previousMode;
   nativeFullscreen = false;
   lastReading = null;
+  playedThrough = null;
   clearTimeout(controlTimer);
   clearTimeout(hintTimer);
   cancelScheduledEffects();
